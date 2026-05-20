@@ -151,7 +151,6 @@ def lemmatize_word(word):
     w = word.lower()
     if w in LEMMA_DICT:
         return LEMMA_DICT[w]
-    # Simple suffix rules for regular words
     for suffix, replacement, min_len in [
         ('ying','y',3), ('ing','',4), ('ied','y',3),
         ('ies','y',3),  ('ed','',4),  ('er','',4),
@@ -168,41 +167,27 @@ def lemmatize_word(word):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def clean_tweet(text):
-    """
-    Clean a raw tweet text.
-    Removes: @mentions, URLs, hashtag symbols, punctuation, numbers, extra spaces.
-    Converts to lowercase.
-    """
     text = str(text)
-    text = re.sub(r'@\w+', '', text)           # remove @mentions
-    text = re.sub(r'http\S+|www\S+', '', text) # remove URLs
-    text = re.sub(r'#(\w+)', r'\1', text)      # keep hashtag word, remove #
-    text = re.sub(r'[^a-zA-Z\s]', '', text)    # keep only letters and spaces
-    text = re.sub(r'\s+', ' ', text)           # collapse multiple spaces
+    text = re.sub(r'@\w+', '', text)
+    text = re.sub(r'http\S+|www\S+', '', text)
+    text = re.sub(r'#(\w+)', r'\1', text)
+    text = re.sub(r'[^a-zA-Z\s]', '', text)
+    text = re.sub(r'\s+', ' ', text)
     return text.strip().lower()
 
 def tokenize(text):
-    """Split cleaned text into individual word tokens."""
     return re.findall('[a-z]+', text.lower())
 
 def remove_stopwords(tokens):
-    """Remove stop words from token list."""
     return [w for w in tokens if w not in STOP_WORDS and len(w) > 1]
 
 def stem_tokens(tokens):
-    """Apply Porter Stemmer to each token."""
     return [stemmer.stem(w) for w in tokens]
 
 def lemmatize_tokens(tokens):
-    """Apply lemmatization to each token."""
     return [lemmatize_word(w) for w in tokens]
 
 def full_pipeline(text, use_stemming=True):
-    """
-    Complete NLP preprocessing pipeline:
-    Raw Text → Clean → Tokenize → Remove Stopwords → Stem/Lemmatize
-    Returns: cleaned string ready for vectorization
-    """
     cleaned  = clean_tweet(text)
     tokens   = tokenize(cleaned)
     no_stop  = remove_stopwords(tokens)
@@ -221,18 +206,75 @@ def full_pipeline(text, use_stemming=True):
 def load_data(sample_size=5000):
     """
     Load tweet dataset and apply preprocessing pipeline.
-    We sample 5000 rows for speed in the demo (full dataset = 31,962 tweets).
+    Supports multiple CSV formats:
+      - Davidson et al. (columns: count, hate_speech, offensive_language, neither, class, tweet)
+      - Simple format   (columns: label, tweet)
+      - Sentiment format(columns: sentiment, tweet)
     """
-    df = pd.read_csv('tweet.csv', encoding='latin-1')
-    df = df.dropna(subset=['tweet'])
+    # ── 1. Load CSV ──────────────────────────────────────────────────────────
+    try:
+        df = pd.read_csv('tweet.csv', encoding='latin-1')
+    except FileNotFoundError:
+        st.error("❌ `tweet.csv` not found. Make sure it is committed to your GitHub repo.")
+        st.stop()
+
+    # ── 2. Normalise column names (strip whitespace, lowercase) ──────────────
+    df.columns = [c.strip().lower() for c in df.columns]
+
+    # ── 3. Resolve label column ──────────────────────────────────────────────
+    # Priority: 'label' → 'class' (Davidson) → 'sentiment' → positional fallback
+    if 'label' not in df.columns:
+        if 'class' in df.columns:
+            # Davidson dataset: class 0 = hate speech, 1 = offensive, 2 = neither
+            # Remap to binary: 0 = Not Hate, 1 = Hate Speech
+            df['label'] = df['class'].apply(lambda x: 1 if int(x) == 0 else 0)
+        elif 'sentiment' in df.columns:
+            df = df.rename(columns={'sentiment': 'label'})
+        else:
+            # Last resort: assume second column is label
+            df = df.rename(columns={df.columns[1]: 'label'})
+
+    # ── 4. Resolve tweet column ──────────────────────────────────────────────
+    if 'tweet' not in df.columns:
+        # Try common alternative names
+        for alt in ['text', 'tweets', 'content', 'message']:
+            if alt in df.columns:
+                df = df.rename(columns={alt: 'tweet'})
+                break
+        else:
+            # Last resort: assume last column is the tweet text
+            df = df.rename(columns={df.columns[-1]: 'tweet'})
+
+    # ── 5. Final validation ───────────────────────────────────────────────────
+    if 'label' not in df.columns or 'tweet' not in df.columns:
+        st.error(
+            f"Could not find 'label' and 'tweet' columns. "
+            f"Columns found: {list(df.columns)}"
+        )
+        st.stop()
+
+    # ── 6. Clean up ───────────────────────────────────────────────────────────
+    df = df.dropna(subset=['tweet', 'label'])
     df['tweet'] = df['tweet'].astype(str)
+    df['label'] = pd.to_numeric(df['label'], errors='coerce')
+    df = df.dropna(subset=['label'])
+    df['label'] = df['label'].astype(int)
 
-    # Sample for speed (stratified to keep class ratio)
-    df = df.groupby('label', group_keys=False).apply(
-        lambda x: x.sample(min(len(x), sample_size // 2), random_state=42)
-    ).reset_index(drop=True)
+    # Keep only rows where label is 0 or 1
+    df = df[df['label'].isin([0, 1])].reset_index(drop=True)
 
-    # Apply full pipeline
+    if len(df) == 0:
+        st.error("No valid rows found after filtering labels to 0/1. Check your CSV.")
+        st.stop()
+
+    # ── 7. Stratified sample for speed ───────────────────────────────────────
+    sampled_groups = []
+    for label_val, group in df.groupby('label'):
+        n = min(len(group), sample_size // 2)
+        sampled_groups.append(group.sample(n, random_state=42))
+    df = pd.concat(sampled_groups, ignore_index=True)
+
+    # ── 8. Apply NLP pipeline ─────────────────────────────────────────────────
     df['cleaned']    = df['tweet'].apply(clean_tweet)
     df['tokens']     = df['cleaned'].apply(tokenize)
     df['no_stop']    = df['tokens'].apply(remove_stopwords)
@@ -240,9 +282,11 @@ def load_data(sample_size=5000):
     df['lemmatized'] = df['no_stop'].apply(lemmatize_tokens)
     df['processed']  = df['tweet'].apply(lambda x: full_pipeline(x, use_stemming=True))
 
-    # Sentiment label
+    # ── 9. Human-readable sentiment label ────────────────────────────────────
     df['sentiment'] = df['label'].map({0: 'Not Hate', 1: 'Hate Speech'})
+
     return df
+
 
 @st.cache_resource(show_spinner=False)
 def train_models(df):
@@ -327,7 +371,6 @@ with st.spinner("🤖 Training all models (NB + LR + SVM × BoW + TF-IDF)..."):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# ═══════════════════════════════════════════════════════════════════════════════
 # PAGE 1: HOME & DATASET
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -373,7 +416,6 @@ This is typical of real-world NLP tasks — most social media content is not hat
     with col_b:
         st.markdown("### 📊 Class Distribution")
         fig, axes = plt.subplots(1, 2, figsize=(7, 4))
-        # Bar chart
         counts = df['sentiment'].value_counts()
         colors_bar = ['#4caf50', '#f44336']
         axes[0].bar(counts.index, counts.values, color=colors_bar,
@@ -383,7 +425,6 @@ This is typical of real-world NLP tasks — most social media content is not hat
         for i, v in enumerate(counts.values):
             axes[0].text(i, v + 10, str(v), ha='center', fontweight='bold')
         axes[0].grid(True, alpha=0.2, axis='y')
-        # Pie chart
         axes[1].pie(counts.values, labels=counts.index, autopct='%1.1f%%',
                     colors=colors_bar, startangle=90,
                     wedgeprops={'edgecolor': 'white', 'linewidth': 2})
@@ -472,7 +513,6 @@ using the techniques learned in this session.
 </div>
 """, unsafe_allow_html=True)
 
-    # Show word ambiguity example
     st.markdown("### ❓ Why is NLP Hard? — Word Ambiguity Problem")
     examples = [
         ("bank", "I went to the **bank** to deposit money.", "Financial institution 🏦"),
@@ -522,12 +562,10 @@ Raw text → Clean → Tokenize → Remove noise → Normalise → Vectorize →
         st.markdown("---")
         st.markdown("### 📋 Pipeline Trace — Step by Step")
 
-        # Step 1
         with st.expander("🟢 Step 1: Raw Input", expanded=True):
             st.code(user_input)
             st.caption("This is the raw tweet exactly as it appears on Twitter.")
 
-        # Step 2
         with st.expander("🟡 Step 2: Text Cleaning", expanded=True):
             cleaned = clean_tweet(user_input)
             st.code(cleaned)
@@ -541,14 +579,12 @@ Raw text → Clean → Tokenize → Remove noise → Normalise → Vectorize →
             - Converted to **lowercase**
             """)
 
-        # Step 3
         with st.expander("🟠 Step 3: Tokenization", expanded=True):
             tokens = tokenize(cleaned)
             st.write(tokens)
             st.caption(f"Split into **{len(tokens)} tokens** (individual words)")
             st.info("💡 Tokenization = splitting text into individual word pieces.")
 
-        # Step 4
         with st.expander("🔵 Step 4: Stop-Word Removal", expanded=True):
             no_stop = remove_stopwords(tokens)
             removed = [w for w in tokens if w not in no_stop]
@@ -563,21 +599,18 @@ Raw text → Clean → Tokenize → Remove noise → Normalise → Vectorize →
             reduction = (1 - len(no_stop)/max(len(tokens),1)) * 100
             st.success(f"✅ Reduced from {len(tokens)} → {len(no_stop)} tokens ({reduction:.0f}% reduction)")
 
-        # Step 5a — Stemming
         with st.expander("🟣 Step 5a: Stemming (Porter Stemmer)", expanded=True):
             stemmed = stem_tokens(no_stop)
             comparison = pd.DataFrame({'Before': no_stop, 'After Stemming': stemmed})
             st.dataframe(comparison.T, use_container_width=True)
             st.warning("⚠️ Stemming is fast but may produce non-real words (e.g., 'gover' not 'govern').")
 
-        # Step 5b — Lemmatization
         with st.expander("🟤 Step 5b: Lemmatization (Dictionary-based)", expanded=True):
             lemmas = lemmatize_tokens(no_stop)
             comparison2 = pd.DataFrame({'Before': no_stop, 'After Lemmatization': lemmas})
             st.dataframe(comparison2.T, use_container_width=True)
             st.success("✅ Lemmatization always produces real dictionary words.")
 
-        # Summary
         st.markdown("### ✅ Pipeline Summary")
         cols = st.columns(5)
         labels = ["Raw", "Cleaned", "Tokens", "No Stops", "Final"]
@@ -610,7 +643,6 @@ A token is usually a word, but can also be a sentence, character, or sub-word.<b
 </div>
 """, unsafe_allow_html=True)
 
-        # Live demo
         sample = st.text_input("Try tokenization on any text:",
                                 value="NLP is amazing! Transformers changed AI forever.")
         if sample:
@@ -660,7 +692,6 @@ The meaning is <b>completely preserved</b>!
         sw_display = sorted(list(STOP_WORDS))
         st.write(', '.join([f'`{w}`' for w in sw_display[:40]]) + '...')
 
-        # Before vs after stats
         before = [len(t) for t in df['tokens']]
         after  = [len(t) for t in df['no_stop']]
         avg_before = np.mean(before)
@@ -775,7 +806,6 @@ Computers are the same — they need text converted to their "sheet music" (numb
 </div>
 """, unsafe_allow_html=True)
 
-    # Key Terminology
     st.markdown("### 📖 Key Terminology")
     col1, col2, col3 = st.columns(3)
     with col1:
@@ -823,7 +853,6 @@ You lose the ORDER but know which words and how many times each appeared.
 </div>
 """, unsafe_allow_html=True)
 
-        # Live BoW demo on real tweets
         sample_tweets = df.sample(4, random_state=10)['tweet'].tolist()
         st.markdown("**Live BoW on 4 Real Tweets:**")
 
@@ -901,7 +930,6 @@ Unlike BoW/TF-IDF, embeddings capture <b>semantic meaning</b>:<br>
 </div>
 """, unsafe_allow_html=True)
 
-        # 2D visualization of word clusters
         st.markdown("**Simulated 2D Word Embedding Space (Tweet vocabulary):**")
         word_positions = {
             'hate':    (7.5, 7.2), 'anger':   (7.8, 7.8), 'rage':     (8.2, 7.0),
@@ -991,7 +1019,6 @@ Our task: Given a tweet → predict if it is <b>Hate Speech</b> or <b>Not Hate S
 - Classification Report
 """)
     with col2:
-        # Training data split visualization
         fig, ax = plt.subplots(figsize=(8, 3))
         ax.barh(['Test Set (20%)', 'Training Set (80%)'],
                 [int(len(df)*0.2), int(len(df)*0.8)],
@@ -1007,7 +1034,6 @@ Our task: Given a tweet → predict if it is <b>Hate Speech</b> or <b>Not Hate S
     st.divider()
     st.markdown("### 🤖 All 6 Models — Results")
 
-    # Build comparison table
     rows = []
     for key, res in model_results.items():
         vec, clf = key.split(' + ')
@@ -1029,7 +1055,6 @@ Our task: Given a tweet → predict if it is <b>Hate Speech</b> or <b>Not Hate S
     display_df = results_df[['Vectorizer','Classifier','Accuracy','F1-Score']].reset_index(drop=True)
     st.dataframe(display_df, use_container_width=True)
 
-    # Bar chart comparison
     fig, axes = plt.subplots(1, 2, figsize=(13, 4))
     model_labels = [f"{r['Vectorizer']}\n+{r['Classifier']}" for _, r in results_df.iterrows()]
     acc_vals = results_df['Acc (num)'].values * 100
@@ -1072,7 +1097,6 @@ elif page == "📊  Session 2: Model Evaluation":
     st.title("📊 Session 2 — Model Evaluation in Depth")
     st.divider()
 
-    # Select model to inspect
     model_key = st.selectbox("Select model to inspect:",
                               list(model_results.keys()),
                               index=0)
@@ -1110,7 +1134,6 @@ The confusion matrix shows exactly where the model gets things right and wrong:<
         plt.tight_layout()
         st.pyplot(fig); plt.close()
 
-        # Annotate the cells
         tn, fp, fn, tp = cm.ravel()
         st.markdown(f"""
 | Cell | Value | Meaning |
@@ -1157,7 +1180,6 @@ The confusion matrix shows exactly where the model gets things right and wrong:<
         st.pyplot(fig2); plt.close()
 
     st.divider()
-    # Word Cloud Section
     if WORDCLOUD_OK:
         st.markdown("### ☁️ Word Cloud — Most Important Words")
         col_wc1, col_wc2 = st.columns(2)
@@ -1196,7 +1218,6 @@ along with confidence scores and the full preprocessing trace.
 </div>
 """, unsafe_allow_html=True)
 
-    # Model selection
     col_sel, col_info = st.columns([1, 2])
     with col_sel:
         selected_model = st.selectbox("Choose Model + Vectorizer:",
@@ -1211,7 +1232,6 @@ along with confidence scores and the full preprocessing trace.
 
     st.divider()
 
-    # Input area
     example_tweets = [
         "I love today! The weather is amazing and everyone seems happy 😊",
         "These people should be removed from our country #racist",
@@ -1230,35 +1250,29 @@ along with confidence scores and the full preprocessing trace.
 
     if st.button("🔍 Analyse Tweet", type="primary") and user_tweet.strip():
         with st.spinner("Processing..."):
-            # Preprocessing trace
             cleaned_  = clean_tweet(user_tweet)
             tokens_   = tokenize(cleaned_)
             no_stop_  = remove_stopwords(tokens_)
             stemmed_  = stem_tokens(no_stop_)
             processed_= ' '.join(stemmed_)
 
-            # Prediction
             vec = res_sel['vectorizer']
             clf = res_sel['classifier']
             X_new = vec.transform([processed_])
-
             prediction = clf.predict(X_new)[0]
 
-            # Confidence scores
             if hasattr(clf, 'predict_proba'):
                 proba = clf.predict_proba(X_new)[0]
                 conf_not_hate  = proba[0] * 100
                 conf_hate      = proba[1] * 100
             elif hasattr(clf, 'decision_function'):
                 df_score = clf.decision_function(X_new)[0]
-                # Convert decision function to approximate confidence
                 conf_hate     = max(0, min(100, 50 + df_score * 10))
                 conf_not_hate = 100 - conf_hate
             else:
                 conf_hate     = 80 if prediction == 1 else 20
                 conf_not_hate = 100 - conf_hate
 
-        # Result display
         st.divider()
         if prediction == 1:
             st.markdown("""
@@ -1282,7 +1296,6 @@ This tweet does not appear to contain hate speech.
         col1.metric("Not Hate Speech", f"{conf_not_hate:.1f}%")
         col2.metric("Hate Speech",     f"{conf_hate:.1f}%")
 
-        # Confidence bar
         fig_conf, ax_conf = plt.subplots(figsize=(8, 2))
         ax_conf.barh(['Hate Speech', 'Not Hate'], [conf_hate, conf_not_hate],
                      color=['#e74c3c', '#27ae60'], edgecolor='black')
@@ -1294,7 +1307,6 @@ This tweet does not appear to contain hate speech.
         plt.tight_layout()
         st.pyplot(fig_conf); plt.close()
 
-        # Preprocessing trace
         st.markdown("### 🔍 Preprocessing Trace")
         trace_data = {
             'Step': ['1. Original', '2. Cleaned', '3. Tokens',
@@ -1310,7 +1322,6 @@ This tweet does not appear to contain hate speech.
         }
         st.dataframe(pd.DataFrame(trace_data), use_container_width=True, hide_index=True)
 
-        # Top influential words from TF-IDF
         if 'TF-IDF' in selected_model:
             feature_names = vec.get_feature_names_out()
             X_arr = X_new.toarray()[0]
@@ -1342,7 +1353,6 @@ elif page == "📋  Session Summary":
 
     st.divider()
 
-    # All model results in one chart
     st.markdown("## 📊 All Model Results — Final Comparison")
     rows = []
     for k, r in model_results.items():
@@ -1354,7 +1364,6 @@ elif page == "📋  Session Summary":
 
     st.divider()
 
-    # Cheat sheet
     st.markdown("## 📝 Session Cheat Sheet")
     col_a, col_b = st.columns(2)
 
